@@ -57,6 +57,7 @@ Op Windows zelf kan ook gewoon `cargo build --release` (met de MSVC-toolchain).
 | `--niet-bestaand` | alleen: ook gesloopte / ingetrokken / niet gerealiseerde / ten onrechte opgevoerde objecten |
 | `--peildatum YYYY-MM-DD` | datum voor "actueel" (standaard: datum van het extract) |
 | `--geen-adres` | geen tabel `adres` aanmaken |
+| `--geen-gemeentenamen` | gemeentenamen niet bij PDOK ophalen (tabel `gemeente` bevat dan alleen codes) |
 | `--alleen pnd,vbo,...` | alleen bepaalde objecttypen (`pnd,vbo,num,opr,wpl,lig,sta,gwr`) |
 | `-j, --threads N` | aantal parser-threads (standaard: alle cores) |
 | `--workdir DIR` | map voor download en uitgepakte zips (standaard `./intermediate`) |
@@ -100,125 +101,100 @@ Inactieve en niet-BAG-voorkomens staan niet in de gewone objectbestanden, maar i
 `9999Inactief…` en `9999NietBag…`, die bagextract2 niet inleest
 ([Geoforum, antwoord Kadaster](https://geoforum.nl/t/lv-bag-extract-inactief-nietbag-en-inonderzoek-zip-bestanden/5661)).
 
-## Tabellen
+## Tabellen en views
 
-| tabel | geometrie | inhoud |
+Elke BAG-tabel bestaat twee keer:
+
+* **`<naam>_t`**: de tabel met de data. Statussen en typen staan erin als kleine getallen (codes).
+* **`<naam>`**: een view op `<naam>_t` die de codes vervangt door de tekst, met de kolomnamen
+  van het oude PostGIS-schema van bagextract.
+
+Voor normaal gebruik (QGIS, `ogr2ogr`, SQL) gebruik je de views. Een ruimtelijke selectie op een
+view is net zo snel als op de tabel, omdat GDAL de R-tree van `<naam>_t` gebruikt. Bij een volledige
+doorloop van een grote tabel (tellen, groeperen, exporteren) is de view 15–50% trager dan
+`<naam>_t`, door het opzoeken van de tekst per rij. Wie dat merkt, kan rechtstreeks `<naam>_t`
+met de codes gebruiken.
+
+| view (tabel = view + `_t`) | geometrie | inhoud |
 |---|---|---|
-| `adres` | POINT `geopunt` | alle actuele hoofd- én nevenadressen van bestaande/te bouwen verblijfsobjecten, ligplaatsen en standplaatsen: straat, huisnummer, huisletter, toevoeging, postcode, woonplaats, gemeentecode, gebruiksdoel, oppervlakte, pand-id. Bij lig-/standplaatsen is het punt het zwaartepunt van het vlak |
+| `adres` | POINT `geopunt` | alle actuele hoofd- én nevenadressen van bestaande/te bouwen verblijfsobjecten, ligplaatsen en standplaatsen: straat, huisnummer, huisletter, toevoeging, postcode, woonplaats, gemeentecode, **gemeentenaam, provincie**, gebruiksdoel, oppervlakte, pand-id, status. Bij lig-/standplaatsen is het punt het zwaartepunt van het vlak |
 | `pand` | POLYGON `geovlak` | panden, bouwjaar, status |
 | `verblijfsobject` | POINT `geopunt` | hoofdadres, status, oppervlakte, `gebruiksdoel` en `pandidentificatie` (komma-gescheiden tekst). Heeft een VBO alleen een vlak, dan is het punt het zwaartepunt daarvan |
-| `verblijfsobjectgebruiksdoel` | – | `verblijfsobjectfid`, `gebruiksdoel` (code): één rij per gebruiksdoel |
-| `verblijfsobjectpand` | – | `verblijfsobjectfid`, `gerelateerdpand`: één rij per gerelateerd pand |
-| `adresseerbaarobjectnevenadres` | – | `typeadresseerbaarobject` (code), `objectfid`, `identificatie`, `nevenadres` |
-| `nummeraanduiding` | – | postcode, huisnummer, huisletter, toevoeging, openbare ruimte, woonplaats |
-| `openbareruimte` | – | straatnamen e.d. |
+| `verblijfsobjectgebruiksdoel` | – | één rij per gebruiksdoel: `identificatie`, begin/eind, `verblijfsobjectstatus`, `gebruiksdoelverblijfsobject` (zoals vroeger), plus `verblijfsobjectfid` |
+| `verblijfsobjectpand` | – | één rij per gerelateerd pand: `identificatie`, begin/eind, `verblijfsobjectstatus`, `gerelateerdpand` (zoals vroeger), plus `verblijfsobjectfid` |
+| `adresseerbaarobjectnevenadres` | – | `identificatie`, `nevenadres`, `typeadresseerbaarobject`, `objectfid` |
+| `nummeraanduiding` | – | postcode, huisnummer, huisletter, toevoeging, status, type, openbare ruimte, woonplaats |
+| `openbareruimte` | – | straatnamen, status, type |
 | `woonplaats` | MULTIPOLYGON `geovlak` | woonplaatsen |
-| `ligplaats`, `standplaats` | POLYGON `geovlak` | met hoofdadres |
+| `ligplaats`, `standplaats` | POLYGON `geovlak` | met hoofdadres en status |
 | `gemeente_woonplaats` | – | relatie woonplaats ↔ gemeente |
 
-`adres` is een echte tabel en geen view. Een view met vier joins over 10 miljoen
-rijen is te traag om in QGIS te verkennen, en zo krijgt `adres` een eigen ruimtelijke index.
+In de `--compleet`-variant is er per view ook een `<naam>_actueel` (alleen actueel en bestaand of te bouwen).
+
+Hulptabellen (geen view, worden door de views gebruikt):
+
+| tabel | inhoud |
+|---|---|
+| `gemeente` | `gemeentecode`, `gemeentenaam`, `provinciecode`, `provincienaam`. De codes komen uit de BAG (`gemeente_woonplaats`), de namen en provincies uit [PDOK Bestuurlijke Gebieden](https://api.pdok.nl/kadaster/bestuurlijkegebieden/ogc/v1) (Kadaster). Die worden tijdens de conversie opgehaald; met `--geen-gemeentenamen` of zonder internet blijven de namen leeg. PDOK levert alleen de huidige gemeenten, dus in de `--compleet`-variant hebben opgeheven gemeenten geen naam |
+| `straatnaam` | elke straatnaamtekst één keer (`fid`, `naam`). "Kerkstraat" staat er dus één keer in, ook al zijn er honderden |
+| `domein_<naam>` | codes en teksten van statussen en typen, zie hieronder |
+
+`adres_t` verwijst met `straatnaamfid` / `verkortestraatnaamfid` naar `straatnaam`, met
+`woonplaatsfid` naar `woonplaats_t` en met `gemeentefid` naar `gemeente`. De view `adres` zet daar
+weer de teksten voor in de plaats.
+
+`adres_t` is een echte tabel en geen view over de andere tabellen. Een view met vier joins over
+10 miljoen rijen is te traag om in QGIS te verkennen, en zo heeft `adres` een eigen ruimtelijke index.
 Ook in de `--compleet`-variant bevat `adres` alleen de actuele selectie.
 
-Koppeltabellen verwijzen met `verblijfsobjectfid` / `objectfid` naar de `fid` van het
-voorkomen. Dat werkt ook in de `--compleet`-variant, waar één identificatie meerdere voorkomens heeft:
-
-```sql
-SELECT v.identificatie, p.gerelateerdpand
-FROM verblijfsobject v JOIN verblijfsobjectpand p ON p.verblijfsobjectfid = v.fid;
-```
-
-### Codes en field domains
-
-Statussen, `openbareruimtetype`, `typeadresseerbaarobject` en `gebruiksdoel` (in de
-koppeltabel) zijn opgeslagen als kleine getallen. Dat scheelt ongeveer 2 GB herhaalde
-tekst. De betekenis staat in de GeoPackage schema-extensie (`gpkg_data_columns` +
-`gpkg_data_column_constraints`). GDAL leest dat als *field domain*, en QGIS toont
-daardoor de tekst in plaats van het getal.
-
-In SQL vertaal je een code zo:
-
-```sql
-SELECT p.identificatie, c.description AS pandstatus
-FROM pand p
-JOIN gpkg_data_column_constraints c
-  ON c.constraint_name = 'pandstatus' AND c.value = p.pandstatus;
-```
-
-Zie `SELECT * FROM gpkg_data_column_constraints` voor alle codes. In `adres.adresseerbaarobjectstatus`
-zijn ligplaatscodes +100 en standplaatscodes +200, zodat één kolom alle drie de typen bevat
-(domein `adresseerbaarobjectstatus`).
+In de `_t`-tabellen verwijzen de koppeltabellen met `verblijfsobjectfid` / `objectfid` naar de
+`fid` van het voorkomen. Dat werkt ook in de `--compleet`-variant, waar één identificatie meerdere voorkomens heeft.
 
 Alle geometrieën zijn 2D in EPSG:28992 (RD New). Datums zijn GeoPackage `DATE` (`YYYY-MM-DD`).
 Polygonen hebben geen bounding box in de geometrie-header (optioneel in de standaard, scheelt 32 bytes per pand).
+In de `_t`-tabellen staat de geometriekolom achteraan, zodat het opzoeken van bijvoorbeeld een
+woonplaatsnaam niet eerst langs een grote geometrie hoeft.
 
 Voorbeeld:
 
 ```sql
 SELECT openbareruimtenaam, huisnummer, huisletter, huisnummertoevoeging, postcode,
-       woonplaatsnaam, gebruiksdoel, oppervlakte
+       woonplaatsnaam, gemeentenaam, provincienaam, gebruiksdoel, oppervlakte, adresseerbaarobjectstatus
 FROM adres WHERE postcode = '6131BE' ORDER BY huisnummer;
 ```
 
-## Verschillen met bagextract (PostGIS): bestaande SQL aanpassen
+### Codes
 
-De tabel- en kolomnamen volgen het oude PostGIS-schema van bagextract. Een aantal velden is
-nu als code opgeslagen of naar een koppeltabel verplaatst. Queries die daarop leunen moet je aanpassen.
+Codes en hun tekst staan in kleine opzoektabellen `domein_<naam>` (`code`, `waarde`), bijvoorbeeld
+`domein_pandstatus` en `domein_gebruiksdoel`. Daarnaast staan ze in de GeoPackage schema-extensie
+(`gpkg_data_columns` + `gpkg_data_column_constraints`). GDAL leest dat als *field domain*, zodat
+QGIS ook in een `_t`-tabel de tekst toont.
 
-| oud (PostGIS) | nieuw (GeoPackage) | aanpassing |
-|---|---|---|
-| `pand.pandstatus` = tekst (enum) | `pand.pandstatus` = code | via `gpkg_data_column_constraints`, zie hieronder |
-| `verblijfsobject.verblijfsobjectstatus`, `nummeraanduiding.nummeraanduidingstatus`, `openbareruimte.openbareruimtestatus`, `woonplaats.woonplaatsstatus`, `ligplaats.ligplaatsstatus`, `standplaats.standplaatsstatus`, `gemeente_woonplaats.status` = tekst | code | idem |
-| `nummeraanduiding.typeadresseerbaarobject`, `openbareruimte.openbareruimtetype` = tekst | code | idem |
-| `verblijfsobjectgebruiksdoel (identificatie, begindatum…, einddatum…, verblijfsobjectstatus, gebruiksdoelverblijfsobject)` | `verblijfsobjectgebruiksdoel (verblijfsobjectfid, gebruiksdoel)`, gebruiksdoel als code | join op `verblijfsobject.fid`; of gebruik de tekstkolom `verblijfsobject.gebruiksdoel` |
-| `verblijfsobjectpand (identificatie, begindatum…, einddatum…, verblijfsobjectstatus, gerelateerdpand)` | `verblijfsobjectpand (verblijfsobjectfid, gerelateerdpand)` | join op `verblijfsobject.fid`; of gebruik `verblijfsobject.pandidentificatie` |
-| `adresseerbaarobjectnevenadres (identificatie, nevenadres)` | `adresseerbaarobjectnevenadres (typeadresseerbaarobject, objectfid, identificatie, nevenadres)` | `identificatie` en `nevenadres` werken zoals vroeger |
-| `verblijfsobject.geovlak` | vervallen; `geopunt` is het zwaartepunt als er geen punt is | – |
-| views `pandactueel`, `pandactueelbestaand`, … | standaardvariant: de tabellen zelf zijn al actueel en bestaand; `--compleet`: views `pand_actueel`, … | viewnaam aanpassen |
-| `postprocess.sql` (indexen, views) | niet nodig, zit al in de GeoPackage | – |
-
-Statusfilter, oud:
+Snel filteren op code in een `_t`-tabel:
 
 ```sql
-SELECT * FROM pand WHERE pandstatus = 'Pand in gebruik';
+SELECT p.* FROM pand_t p
+JOIN domein_pandstatus d ON d.code = p.pandstatus
+WHERE d.waarde = 'Pand in gebruik';
 ```
 
-nieuw:
+In `adres_t.adresseerbaarobjectstatus` zijn ligplaatscodes +100 en standplaatscodes +200, zodat
+één kolom alle drie de objecttypen bevat (`domein_adresseerbaarobjectstatus`).
 
-```sql
-SELECT p.* FROM pand p
-JOIN gpkg_data_column_constraints c
-  ON c.constraint_name = 'pandstatus' AND c.value = p.pandstatus
-WHERE c.description = 'Pand in gebruik';
-```
+## Verschillen met bagextract (PostGIS)
 
-Gebruiksdoel, oud:
+De views hebben dezelfde namen en kolommen als de tabellen van het oude PostGIS-schema van
+bagextract. Bestaande SQL werkt dus grotendeels zonder aanpassing, ook voor de koppeltabellen
+`verblijfsobjectgebruiksdoel` en `verblijfsobjectpand`. Verschillen:
 
-```sql
-SELECT v.* FROM verblijfsobject v
-JOIN verblijfsobjectgebruiksdoel g ON g.identificatie = v.identificatie
-WHERE g.gebruiksdoelverblijfsobject = 'winkelfunctie';
-```
-
-nieuw:
-
-```sql
-SELECT v.* FROM verblijfsobject v
-JOIN verblijfsobjectgebruiksdoel g ON g.verblijfsobjectfid = v.fid
-JOIN gpkg_data_column_constraints c
-  ON c.constraint_name = 'gebruiksdoel' AND c.value = g.gebruiksdoel
-WHERE c.description = 'winkelfunctie';
-```
-
-of, eenvoudiger maar zonder index:
-
-```sql
-SELECT * FROM verblijfsobject WHERE ',' || gebruiksdoel || ',' LIKE '%,winkelfunctie,%';
-```
-
-In QGIS hoef je niets aan te passen: de codes worden via de field domains als tekst getoond.
-De tabel `adres` bevat de status als code (`adresseerbaarobjectstatus`); de straat, woonplaats
-en `gebruiksdoel` zijn daar gewoon tekst.
+| oud (PostGIS) | nieuw (GeoPackage) |
+|---|---|
+| kolom `id` | `fid` |
+| `verblijfsobject.geovlak` | vervallen; `geopunt` is het zwaartepunt als er geen punt is |
+| `adresseerbaarobjectnevenadres` had alleen `identificatie`, `nevenadres` | die kolommen bestaan nog; `typeadresseerbaarobject` en `objectfid` zijn erbij |
+| views `pandactueel`, `pandactueelbestaand`, … | standaardvariant: de views zelf zijn al actueel en bestaand; `--compleet`: `pand_actueel`, … |
+| `postprocess.sql` (indexen, views) | niet nodig, zit al in de GeoPackage |
+| geen `adres`-tabel | view `adres` |
 
 ## Opbouw
 

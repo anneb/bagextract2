@@ -333,6 +333,46 @@ pub struct FinishOptions {
     pub views: bool,
     /// create the `adres` table
     pub adres: bool,
+    /// gemeenten from PDOK Bestuurlijke Gebieden: (code '0263', naam, provinciecode, provincienaam)
+    pub gemeenten: Vec<Gemeente>,
+}
+
+pub struct Gemeente {
+    pub code: String,
+    pub naam: String,
+    pub provinciecode: Option<String>,
+    pub provincienaam: Option<String>,
+}
+
+/// Table `gemeente`: every gemeentecode from the BAG (gemeente_woonplaats) plus the
+/// current gemeenten from PDOK, with name and provincie where known.
+fn create_gemeente_table(c: &Connection, tables: &HashSet<&'static str>, gemeenten: &[Gemeente], description: &str) -> Result<()> {
+    c.execute_batch(
+        "CREATE TABLE gemeente (fid INTEGER PRIMARY KEY NOT NULL, gemeentecode TEXT NOT NULL UNIQUE,
+            gemeentenaam TEXT, provinciecode TEXT, provincienaam TEXT)",
+    )?;
+    if tables.contains("gemeente_woonplaats") {
+        c.execute_batch(
+            "INSERT OR IGNORE INTO gemeente (fid, gemeentecode)
+             SELECT DISTINCT CAST(gemeentecode AS INTEGER), gemeentecode FROM gemeente_woonplaats_t WHERE gemeentecode NOT NULL",
+        )?;
+    }
+    let mut st = c.prepare(
+        "INSERT INTO gemeente (fid, gemeentecode, gemeentenaam, provinciecode, provincienaam) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(fid) DO UPDATE SET gemeentenaam = ?3, provinciecode = ?4, provincienaam = ?5",
+    )?;
+    for g in gemeenten {
+        if let Ok(n) = g.code.parse::<i64>() {
+            st.execute(params![n, g.code, g.naam, g.provinciecode, g.provincienaam])?;
+        }
+    }
+    register_layer(
+        c,
+        "gemeente",
+        None,
+        &format!("gemeentecodes uit de BAG, namen uit PDOK Bestuurlijke Gebieden; {description}"),
+    )?;
+    Ok(())
 }
 
 /// SQL condition: valid on the peildatum and status is existing or to-be-built.
@@ -375,6 +415,19 @@ pub struct GpkgWriter {
     domains: Domains,
     tables: HashSet<&'static str>,
     description: String,
+    /// Rows for the link tables, written after the main tables so that every
+    /// table is stored contiguously in the file (better for HTTP range reads).
+    pending: PendingLinks,
+}
+
+#[derive(Default)]
+struct PendingLinks {
+    /// (verblijfsobject fid, gebruiksdoel code)
+    gebruiksdoel: Vec<(i64, i64)>,
+    /// (verblijfsobject fid, pand identificatie)
+    pand: Vec<(i64, String)>,
+    /// (typeadresseerbaarobject code, object fid, identificatie, nevenadres)
+    nevenadres: Vec<(i64, i64, Option<String>, String)>,
 }
 
 impl GpkgWriter {
@@ -443,30 +496,34 @@ impl GpkgWriter {
         }
         let description = format!("BAG extract {extract_date}, peildatum {peil}, gemaakt met bagextract2");
         for t in TABLES.iter().filter(|t| tables.contains(t.name)) {
-            let mut sql = format!("CREATE TABLE \"{}\" (fid INTEGER PRIMARY KEY NOT NULL", t.name);
-            if let Some((g, gt)) = t.geom {
-                sql += &format!(", \"{g}\" {gt}");
-            }
+            // geometry last: attribute lookups (e.g. woonplaatsnaam via the adres view)
+            // then never have to walk past a large geometry blob
+            let mut sql = format!("CREATE TABLE \"{}_t\" (fid INTEGER PRIMARY KEY NOT NULL", t.name);
             for (c, ct) in t.columns {
                 sql += &format!(", \"{c}\" {ct}");
             }
+            if let Some((g, gt)) = t.geom {
+                sql += &format!(", \"{g}\" {gt}");
+            }
             sql += ")";
             conn.execute_batch(&sql)?;
-            register_layer(&conn, t.name, t.geom, &description)?;
-            register_domains(&conn, t.name, t.domains)?;
+            let phys = format!("{}_t", t.name);
+            register_layer(&conn, &phys, t.geom, &format!("{}, codes: zie view {}; {description}", t.name, t.name))?;
+            register_domains(&conn, &phys, t.domains)?;
         }
         conn.execute_batch("BEGIN")?;
-        Ok(GpkgWriter { conn, in_tx: true, domains: Domains::new(), tables, description })
+        Ok(GpkgWriter { conn, in_tx: true, domains: Domains::new(), tables, description, pending: PendingLinks::default() })
     }
 
     pub fn write(&mut self, kind: Kind, objs: &[Obj]) -> Result<()> {
         let c = &self.conn;
         let d = &mut self.domains;
+        let pending = &mut self.pending;
         let sd = status_domain(kind);
         match kind {
             Kind::Pand => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO pand (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, bouwjaar, pandstatus, geovlak) VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO pand_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, bouwjaar, pandstatus, geovlak) VALUES (?,?,?,?,?,?,?,?,?)",
                 )?;
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -475,13 +532,8 @@ impl GpkgWriter {
             }
             Kind::Verblijfsobject => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO verblijfsobject (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, hoofdadres, verblijfsobjectstatus, oppervlakteverblijfsobject, gebruiksdoel, pandidentificatie, geopunt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO verblijfsobject_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, hoofdadres, verblijfsobjectstatus, oppervlakteverblijfsobject, gebruiksdoel, pandidentificatie, geopunt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 )?;
-                let mut s_doel =
-                    c.prepare_cached("INSERT INTO verblijfsobjectgebruiksdoel (verblijfsobjectfid, gebruiksdoel) VALUES (?,?)")?;
-                let mut s_pand =
-                    c.prepare_cached("INSERT INTO verblijfsobjectpand (verblijfsobjectfid, gerelateerdpand) VALUES (?,?)")?;
-                let mut s_neven = nevenadres_stmt(c)?;
                 let type_ao = typeao_code("Verblijfsobject");
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -490,19 +542,19 @@ impl GpkgWriter {
                     st.execute(params![o.identificatie, o.begin, o.eind, o.documentnummer, o.documentdatum, o.geconstateerd, o.hoofdadres, status, o.oppervlakte, doel, pand, o.geom])?;
                     let fid = c.last_insert_rowid();
                     for g in &o.gebruiksdoel {
-                        s_doel.execute(params![fid, d.code("gebruiksdoel", Some(g))])?;
+                        pending.gebruiksdoel.push((fid, d.code("gebruiksdoel", Some(g)).unwrap()));
                     }
                     for p in &o.panden {
-                        s_pand.execute(params![fid, p])?;
+                        pending.pand.push((fid, p.clone()));
                     }
                     for n in &o.nevenadres {
-                        s_neven.execute(params![type_ao, fid, o.identificatie, n])?;
+                        pending.nevenadres.push((type_ao, fid, o.identificatie.clone(), n.clone()));
                     }
                 }
             }
             Kind::Nummeraanduiding => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO nummeraanduiding (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, huisnummer, huisletter, huisnummertoevoeging, postcode, nummeraanduidingstatus, typeadresseerbaarobject, gerelateerdeopenbareruimte, gerelateerdewoonplaats) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO nummeraanduiding_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, huisnummer, huisletter, huisnummertoevoeging, postcode, nummeraanduidingstatus, typeadresseerbaarobject, gerelateerdeopenbareruimte, gerelateerdewoonplaats) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 )?;
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -512,7 +564,7 @@ impl GpkgWriter {
             }
             Kind::OpenbareRuimte => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO openbareruimte (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, openbareruimtenaam, openbareruimtestatus, openbareruimtetype, gerelateerdewoonplaats, verkorteopenbareruimtenaam) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO openbareruimte_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, openbareruimtenaam, openbareruimtestatus, openbareruimtetype, gerelateerdewoonplaats, verkorteopenbareruimtenaam) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 )?;
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -522,7 +574,7 @@ impl GpkgWriter {
             }
             Kind::Woonplaats => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO woonplaats (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, woonplaatsnaam, woonplaatsstatus, geovlak) VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO woonplaats_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, woonplaatsnaam, woonplaatsstatus, geovlak) VALUES (?,?,?,?,?,?,?,?,?)",
                 )?;
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -536,22 +588,21 @@ impl GpkgWriter {
                     ("standplaats", "Standplaats")
                 };
                 let mut st = c.prepare_cached(&format!(
-                    "INSERT INTO {table} (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, hoofdadres, {table}status, geovlak) VALUES (?,?,?,?,?,?,?,?,?)"
+                    "INSERT INTO {table}_t (identificatie, begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, documentnummer, documentdatum, geconstateerd, hoofdadres, {table}status, geovlak) VALUES (?,?,?,?,?,?,?,?,?)"
                 ))?;
-                let mut s_neven = nevenadres_stmt(c)?;
                 let type_ao = typeao_code(label);
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
                     st.execute(params![o.identificatie, o.begin, o.eind, o.documentnummer, o.documentdatum, o.geconstateerd, o.hoofdadres, status, o.geom])?;
                     let fid = c.last_insert_rowid();
                     for n in &o.nevenadres {
-                        s_neven.execute(params![type_ao, fid, o.identificatie, n])?;
+                        pending.nevenadres.push((type_ao, fid, o.identificatie.clone(), n.clone()));
                     }
                 }
             }
             Kind::GemeenteWoonplaats => {
                 let mut st = c.prepare_cached(
-                    "INSERT INTO gemeente_woonplaats (begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, woonplaatscode, gemeentecode, status) VALUES (?,?,?,?,?)",
+                    "INSERT INTO gemeente_woonplaats_t (begindatumtijdvakgeldigheid, einddatumtijdvakgeldigheid, woonplaatscode, gemeentecode, status) VALUES (?,?,?,?,?)",
                 )?;
                 for o in objs {
                     let status = d.code(sd, o.status.as_deref());
@@ -566,6 +617,7 @@ impl GpkgWriter {
     /// field domains, optionally the `_actueel` views and the `adres` table.
     pub fn finish(mut self, opts: &FinishOptions, log: impl Fn(&str)) -> Result<()> {
         if self.in_tx {
+            self.write_pending(&log)?;
             self.conn.execute_batch("COMMIT")?;
             self.in_tx = false;
         }
@@ -578,27 +630,31 @@ impl GpkgWriter {
                 st.execute(params![name, code.to_string(), desc])?;
             }
         }
+        create_domain_tables(c, &self.domains)?;
         let present: Vec<&TableDef> = TABLES.iter().filter(|t| self.tables.contains(t.name)).collect();
         for t in &present {
+            let phys = format!("{}_t", t.name);
             for (i, col) in t.indexes.iter().enumerate() {
-                log(&format!("index {}({col})", t.name));
-                create_index(c, t.name, i, col)?;
+                log(&format!("index {phys}({col})"));
+                create_index(c, &phys, i, col)?;
             }
             if let Some((g, _)) = t.geom {
-                log(&format!("ruimtelijke index {}({g})", t.name));
-                create_rtree(c, t.name, g)?;
+                log(&format!("ruimtelijke index {phys}({g})"));
+                create_rtree(c, &phys, g)?;
             }
         }
         let peil = opts.peildatum.as_str();
-        if opts.views {
-            log("views *_actueel");
-            for t in &present {
+        log("views met tekstwaarden");
+        for t in &present {
+            let (select, alias) = text_view_select(t);
+            c.execute_batch(&format!("CREATE VIEW \"{}\" AS {select}", t.name))?;
+            register_layer(c, t.name, t.geom, &self.description)?;
+            if opts.views {
                 let cond = match t.actueel {
-                    Actueel::Own(kind, sc) => actueel_cond("", kind, Some(sc), peil),
-                    Actueel::VboChild => format!(
-                        "verblijfsobjectfid IN (SELECT fid FROM verblijfsobject WHERE {})",
-                        own_cond(Kind::Verblijfsobject, peil)
-                    ),
+                    Actueel::Own(kind, sc) => actueel_cond(alias, kind, Some(sc), peil),
+                    Actueel::VboChild => {
+                        actueel_cond("v", Kind::Verblijfsobject, Some("verblijfsobjectstatus"), peil)
+                    }
                     Actueel::Nevenadres => {
                         let parts: Vec<String> = [
                             ("verblijfsobject", Kind::Verblijfsobject, "Verblijfsobject"),
@@ -609,33 +665,56 @@ impl GpkgWriter {
                         .filter(|(p, _, _)| self.tables.contains(p))
                         .map(|(p, k, label)| {
                             format!(
-                                "(typeadresseerbaarobject = {} AND objectfid IN (SELECT fid FROM \"{p}\" WHERE {}))",
+                                "({alias}.typeadresseerbaarobject = {} AND {alias}.objectfid IN (SELECT fid FROM \"{p}_t\" WHERE {}))",
                                 typeao_code(label),
                                 own_cond(*k, peil)
                             )
                         })
                         .collect();
-                        parts.join(" OR ")
+                        format!("({})", parts.join(" OR "))
                     }
                 };
                 let v = format!("{}_actueel", t.name);
-                c.execute_batch(&format!("CREATE VIEW \"{v}\" AS SELECT * FROM \"{}\" WHERE {cond}", t.name))?;
+                c.execute_batch(&format!("CREATE VIEW \"{v}\" AS {select} WHERE {cond}"))?;
                 register_layer(c, &v, t.geom, &format!("{} actueel en bestaand/te bouwen op {peil}; {}", t.name, self.description))?;
-                register_domains(c, &v, t.domains)?;
             }
         }
         if opts.adres {
             let needed = ["verblijfsobject", "nummeraanduiding", "openbareruimte", "woonplaats"];
             if needed.iter().all(|t| self.tables.contains(t)) {
-                log("tabel adres");
+                log("tabel gemeente");
+                create_gemeente_table(c, &self.tables, &opts.gemeenten, &self.description)?;
+                log("tabel adres_t");
                 build_adres(c, &self.tables, peil, &self.description)?;
-                register_domains(c, "adres", ADRES_DOMAINS)?;
+                register_domains(c, "adres_t", ADRES_DOMAINS)?;
                 for (i, col) in ["postcode, huisnummer", "nummeraanduiding", "adresseerbaarobject"].iter().enumerate() {
-                    log(&format!("index adres({col})"));
-                    create_index(c, "adres", i, col)?;
+                    log(&format!("index adres_t({col})"));
+                    create_index(c, "adres_t", i, col)?;
                 }
-                log("ruimtelijke index adres(geopunt)");
-                create_rtree(c, "adres", "geopunt")?;
+                log("ruimtelijke index adres_t(geopunt)");
+                create_rtree(c, "adres_t", "geopunt")?;
+                c.execute_batch(
+                    "CREATE VIEW adres AS SELECT t.fid, t.geopunt, t.nummeraanduiding, t.adresseerbaarobject,
+                        d1.waarde AS typeadresseerbaarobject, t.ishoofdadres,
+                        s1.naam AS openbareruimtenaam, s2.naam AS verkorteopenbareruimtenaam,
+                        t.huisnummer, t.huisletter, t.huisnummertoevoeging, t.postcode,
+                        w.identificatie AS woonplaatscode, w.woonplaatsnaam,
+                        g.gemeentecode, g.gemeentenaam, g.provincienaam,
+                        d2.waarde AS adresseerbaarobjectstatus, t.gebruiksdoel, t.oppervlakte, t.pandidentificatie
+                     FROM adres_t t
+                     LEFT JOIN straatnaam s1 ON s1.fid = t.straatnaamfid
+                     LEFT JOIN straatnaam s2 ON s2.fid = t.verkortestraatnaamfid
+                     LEFT JOIN woonplaats_t w ON w.fid = t.woonplaatsfid
+                     LEFT JOIN gemeente g ON g.fid = t.gemeentefid
+                     LEFT JOIN domein_typeadresseerbaarobject d1 ON d1.code = t.typeadresseerbaarobject
+                     LEFT JOIN domein_adresseerbaarobjectstatus d2 ON d2.code = t.adresseerbaarobjectstatus",
+                )?;
+                register_layer(
+                    c,
+                    "adres",
+                    Some(("geopunt", "POINT")),
+                    &format!("hoofd- en nevenadressen van bestaande/te bouwen objecten op {peil}; {}", self.description),
+                )?;
             } else {
                 eprintln!("\ntabel adres overgeslagen: vereist {}", needed.join(", "));
             }
@@ -643,6 +722,94 @@ impl GpkgWriter {
         log("analyze");
         c.execute_batch("ANALYZE")?;
         Ok(())
+    }
+}
+
+impl GpkgWriter {
+    fn write_pending(&mut self, log: &impl Fn(&str)) -> Result<()> {
+        let p = std::mem::take(&mut self.pending);
+        let c = &self.conn;
+        if !p.gebruiksdoel.is_empty() {
+            log("koppeltabel verblijfsobjectgebruiksdoel");
+            let mut st = c.prepare("INSERT INTO verblijfsobjectgebruiksdoel_t (verblijfsobjectfid, gebruiksdoel) VALUES (?,?)")?;
+            for (fid, code) in &p.gebruiksdoel {
+                st.execute(params![fid, code])?;
+            }
+        }
+        if !p.pand.is_empty() {
+            log("koppeltabel verblijfsobjectpand");
+            let mut st = c.prepare("INSERT INTO verblijfsobjectpand_t (verblijfsobjectfid, gerelateerdpand) VALUES (?,?)")?;
+            for (fid, pand) in &p.pand {
+                st.execute(params![fid, pand])?;
+            }
+        }
+        if !p.nevenadres.is_empty() {
+            log("koppeltabel adresseerbaarobjectnevenadres");
+            let mut st = c.prepare(
+                "INSERT INTO adresseerbaarobjectnevenadres_t (typeadresseerbaarobject, objectfid, identificatie, nevenadres) VALUES (?,?,?,?)",
+            )?;
+            for (t, fid, id, n) in &p.nevenadres {
+                st.execute(params![t, fid, id, n])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lookup tables `domein_<naam>` (code INTEGER PRIMARY KEY, waarde TEXT), used by
+/// the views. Faster to join than gpkg_data_column_constraints (TEXT values).
+fn create_domain_tables(c: &Connection, domains: &Domains) -> Result<()> {
+    let mut created = HashSet::new();
+    for (name, code, desc) in domains.entries() {
+        if created.insert(name) {
+            c.execute_batch(&format!("CREATE TABLE \"domein_{name}\" (code INTEGER PRIMARY KEY, waarde TEXT NOT NULL)"))?;
+        }
+        c.execute(&format!("INSERT INTO \"domein_{name}\" VALUES (?, ?)"), params![code, desc])?;
+    }
+    Ok(())
+}
+
+/// SELECT for the view `<table>` on `<table>_t` with codes replaced by text.
+/// Returns the SQL and the alias of the table whose dates/status define "actueel".
+fn text_view_select(t: &TableDef) -> (String, &'static str) {
+    match t.name {
+        // old (PostGIS bagextract) layout of the link tables
+        "verblijfsobjectgebruiksdoel" | "verblijfsobjectpand" => {
+            let (value, join) = if t.name == "verblijfsobjectpand" {
+                ("t.gerelateerdpand", String::new())
+            } else {
+                (
+                    "dg.waarde AS gebruiksdoelverblijfsobject",
+                    "LEFT JOIN domein_gebruiksdoel dg ON dg.code = t.gebruiksdoel".to_string(),
+                )
+            };
+            (
+                format!(
+                    "SELECT t.fid, t.verblijfsobjectfid, v.identificatie, v.begindatumtijdvakgeldigheid, \
+                     v.einddatumtijdvakgeldigheid, ds.waarde AS verblijfsobjectstatus, {value} \
+                     FROM \"{0}_t\" t JOIN verblijfsobject_t v ON v.fid = t.verblijfsobjectfid \
+                     LEFT JOIN domein_verblijfsobjectstatus ds ON ds.code = v.verblijfsobjectstatus {join}",
+                    t.name
+                ),
+                "v",
+            )
+        }
+        _ => {
+            let mut cols = vec!["t.fid".to_string()];
+            if let Some((g, _)) = t.geom {
+                cols.push(format!("t.\"{g}\""));
+            }
+            let mut joins = String::new();
+            for (col, _) in t.columns {
+                if let Some((i, (_, dom))) = t.domains.iter().enumerate().find(|(_, (c, _))| c == col) {
+                    cols.push(format!("d{i}.waarde AS \"{col}\""));
+                    joins += &format!(" LEFT JOIN \"domein_{dom}\" d{i} ON d{i}.code = t.\"{col}\"");
+                } else {
+                    cols.push(format!("t.\"{col}\""));
+                }
+            }
+            (format!("SELECT {} FROM \"{}_t\" t{joins}", cols.join(", "), t.name), "t")
+        }
     }
 }
 
@@ -667,7 +834,7 @@ fn create_index(c: &Connection, table: &str, i: usize, col: &str) -> Result<()> 
 fn build_adres(c: &Connection, tables: &HashSet<&'static str>, peil: &str, description: &str) -> Result<()> {
     let mut ao = vec![format!(
         "SELECT {vbo} AS typeao, fid AS objfid, identificatie, hoofdadres, verblijfsobjectstatus AS status, gebruiksdoel, \
-         oppervlakteverblijfsobject AS oppervlakte, pandidentificatie, geopunt AS geom FROM verblijfsobject WHERE {cond}",
+         oppervlakteverblijfsobject AS oppervlakte, pandidentificatie, geopunt AS geom FROM verblijfsobject_t WHERE {cond}",
         vbo = typeao_code("Verblijfsobject"),
         cond = own_cond(Kind::Verblijfsobject, peil)
     )];
@@ -675,7 +842,7 @@ fn build_adres(c: &Connection, tables: &HashSet<&'static str>, peil: &str, descr
         if tables.contains(t) {
             let offset = ADRES_STATUS_OFFSET.iter().find(|(kk, _)| *kk == k).unwrap().1;
             ao.push(format!(
-                "SELECT {}, fid, identificatie, hoofdadres, {offset} + {t}status, NULL, NULL, NULL, BAG_Centroid(geovlak) FROM {t} WHERE {}",
+                "SELECT {}, fid, identificatie, hoofdadres, {offset} + {t}status, NULL, NULL, NULL, BAG_Centroid(geovlak) FROM {t}_t WHERE {}",
                 typeao_code(label),
                 own_cond(k, peil)
             ));
@@ -686,7 +853,7 @@ fn build_adres(c: &Connection, tables: &HashSet<&'static str>, peil: &str, descr
         (
             "g.gemeentecode",
             format!(
-                "LEFT JOIN gemeente_woonplaats g ON g.woonplaatscode = {wpl_ref} AND {}",
+                "LEFT JOIN gemeente_woonplaats_t g ON g.woonplaatscode = {wpl_ref} AND {}",
                 actueel_cond("g", Kind::GemeenteWoonplaats, Some("status"), peil)
             ),
         )
@@ -694,28 +861,36 @@ fn build_adres(c: &Connection, tables: &HashSet<&'static str>, peil: &str, descr
         ("NULL", String::new())
     };
     c.execute_batch(&format!(
-        "CREATE TABLE adres (fid INTEGER PRIMARY KEY NOT NULL, geopunt POINT, nummeraanduiding TEXT,
+        "CREATE TABLE adres_t (fid INTEGER PRIMARY KEY NOT NULL, nummeraanduiding TEXT,
             adresseerbaarobject TEXT, typeadresseerbaarobject INTEGER, ishoofdadres BOOLEAN,
-            openbareruimtenaam TEXT, verkorteopenbareruimtenaam TEXT, huisnummer INTEGER, huisletter TEXT,
-            huisnummertoevoeging TEXT, postcode TEXT, woonplaatsnaam TEXT, woonplaatscode TEXT, gemeentecode TEXT,
-            adresseerbaarobjectstatus INTEGER, gebruiksdoel TEXT, oppervlakte INTEGER, pandidentificatie TEXT);
+            straatnaamfid INTEGER, verkortestraatnaamfid INTEGER, huisnummer INTEGER, huisletter TEXT,
+            huisnummertoevoeging TEXT, postcode TEXT, woonplaatsfid INTEGER, gemeentefid INTEGER,
+            adresseerbaarobjectstatus INTEGER, gebruiksdoel TEXT, oppervlakte INTEGER, pandidentificatie TEXT,
+            geopunt POINT);
+         CREATE TABLE straatnaam (fid INTEGER PRIMARY KEY NOT NULL, naam TEXT NOT NULL UNIQUE);
+         INSERT OR IGNORE INTO straatnaam (naam)
+            SELECT openbareruimtenaam FROM openbareruimte_t WHERE openbareruimtenaam NOT NULL
+            UNION SELECT verkorteopenbareruimtenaam FROM openbareruimte_t WHERE verkorteopenbareruimtenaam NOT NULL
+            ORDER BY 1;
          CREATE TEMP TABLE ao AS {ao};
          CREATE INDEX temp.ao_idx ON ao (typeao, objfid);
          BEGIN;
-         INSERT INTO adres (geopunt, nummeraanduiding, adresseerbaarobject, typeadresseerbaarobject, ishoofdadres,
-            openbareruimtenaam, verkorteopenbareruimtenaam, huisnummer, huisletter, huisnummertoevoeging, postcode,
-            woonplaatsnaam, woonplaatscode, gemeentecode, adresseerbaarobjectstatus, gebruiksdoel, oppervlakte, pandidentificatie)
+         INSERT INTO adres_t (geopunt, nummeraanduiding, adresseerbaarobject, typeadresseerbaarobject, ishoofdadres,
+            straatnaamfid, verkortestraatnaamfid, huisnummer, huisletter, huisnummertoevoeging, postcode,
+            woonplaatsfid, gemeentefid, adresseerbaarobjectstatus, gebruiksdoel, oppervlakte, pandidentificatie)
          SELECT ao.geom, n.identificatie, ao.identificatie, ao.typeao, a.hoofd,
-            o.openbareruimtenaam, o.verkorteopenbareruimtenaam, n.huisnummer, n.huisletter, n.huisnummertoevoeging, n.postcode,
-            w.woonplaatsnaam, {wpl_ref}, {gwr_col}, ao.status, ao.gebruiksdoel, ao.oppervlakte, ao.pandidentificatie
+            sn.fid, svn.fid, n.huisnummer, n.huisletter, n.huisnummertoevoeging, n.postcode,
+            w.fid, CAST({gwr_col} AS INTEGER), ao.status, ao.gebruiksdoel, ao.oppervlakte, ao.pandidentificatie
          FROM (SELECT rowid AS aorow, hoofdadres AS num, 1 AS hoofd FROM ao
                UNION ALL
-               SELECT ao.rowid, ne.nevenadres, 0 FROM adresseerbaarobjectnevenadres ne
+               SELECT ao.rowid, ne.nevenadres, 0 FROM adresseerbaarobjectnevenadres_t ne
                JOIN ao ON ao.typeao = ne.typeadresseerbaarobject AND ao.objfid = ne.objectfid) a
          JOIN ao ON ao.rowid = a.aorow
-         JOIN nummeraanduiding n ON n.identificatie = a.num AND {num_cond}
-         LEFT JOIN openbareruimte o ON o.identificatie = n.gerelateerdeopenbareruimte AND {opr_cond}
-         LEFT JOIN woonplaats w ON w.identificatie = {wpl_ref} AND {wpl_cond}
+         JOIN nummeraanduiding_t n ON n.identificatie = a.num AND {num_cond}
+         LEFT JOIN openbareruimte_t o ON o.identificatie = n.gerelateerdeopenbareruimte AND {opr_cond}
+         LEFT JOIN straatnaam sn ON sn.naam = o.openbareruimtenaam
+         LEFT JOIN straatnaam svn ON svn.naam = o.verkorteopenbareruimtenaam
+         LEFT JOIN woonplaats_t w ON w.identificatie = {wpl_ref} AND {wpl_cond}
          {gwr_join};
          COMMIT;
          DROP TABLE temp.ao;",
@@ -726,17 +901,11 @@ fn build_adres(c: &Connection, tables: &HashSet<&'static str>, peil: &str, descr
     ))?;
     register_layer(
         c,
-        "adres",
+        "adres_t",
         Some(("geopunt", "POINT")),
-        &format!("hoofd- en nevenadressen van bestaande/te bouwen objecten op {peil}; {description}"),
+        &format!("adres, codes: zie view adres; {description}"),
     )?;
     Ok(())
-}
-
-fn nevenadres_stmt(c: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
-    c.prepare_cached(
-        "INSERT INTO adresseerbaarobjectnevenadres (typeadresseerbaarobject, objectfid, identificatie, nevenadres) VALUES (?,?,?,?)",
-    )
 }
 
 fn create_rtree(c: &Connection, t: &str, g: &str) -> Result<()> {

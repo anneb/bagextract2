@@ -2,4 +2,4 @@
 *.gpkg
 *.gpkg-journal
 /intermediate
-run.log
+run*.log

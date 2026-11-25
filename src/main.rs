@@ -51,6 +51,9 @@ struct Args {
     /// geen tabel 'adres' aanmaken
     #[arg(long)]
     geen_adres: bool,
+    /// gemeentenamen niet ophalen bij PDOK (tabel gemeente bevat dan alleen codes)
+    #[arg(long)]
+    geen_gemeentenamen: bool,
     /// alleen deze objecttypen, bijv. --alleen pnd,vbo (pnd,vbo,num,opr,wpl,lig,sta,gwr)
     #[arg(long, value_delimiter = ',')]
     alleen: Vec<String>,
@@ -61,6 +64,9 @@ struct Args {
     #[arg(short, long)]
     force: bool,
 }
+
+const GEMEENTEN_URL: &str =
+    "https://api.pdok.nl/kadaster/bestuurlijkegebieden/ogc/v1/collections/gemeentegebied/items?f=json&limit=1000";
 
 const DEFAULT_URL: &str = "https://service.pdok.nl/kadaster/adressen/atom/v1_0/downloads/lvbag-extract-nl.zip";
 
@@ -161,6 +167,9 @@ fn run() -> Result<()> {
         total_bytes as f64 / 1e9
     );
 
+    // fetch gemeente names in the background while parsing
+    let gemeenten_thread = (!args.geen_gemeentenamen && !args.geen_adres).then(|| std::thread::spawn(fetch_gemeenten));
+
     let mut writer = gpkg::GpkgWriter::create(&args.output, &kinds, &extract_date, &peildatum)?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
     let (tx, rx) = crossbeam_channel::bounded::<Msg>(threads * 2);
@@ -172,14 +181,23 @@ fn run() -> Result<()> {
     let write_result: Result<()> = std::thread::scope(|s| {
         let (jobs, zip_paths, filter, abort) = (&jobs, &zip_paths, &filter, &abort);
         s.spawn(move || {
+            // One object type at a time, so each table ends up (nearly) contiguous
+            // in the file. That helps HTTP range reads (GDAL /vsicurl/); the single
+            // writer is the bottleneck anyway, so it costs hardly any time.
             pool.install(|| {
-                jobs.par_iter().for_each_init(HashMap::<usize, ZipArchive<BufReader<File>>>::new, |archives, job| {
-                    if abort.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let (name, result) = run_job(archives, zip_paths, job, filter);
-                    let _ = tx.send(Msg { kind: job.kind, name, result });
-                });
+                for kind in Kind::ALL {
+                    let kind_jobs: Vec<&Job> = jobs.iter().filter(|j| j.kind == kind).collect();
+                    kind_jobs.par_iter().for_each_init(
+                        HashMap::<usize, ZipArchive<BufReader<File>>>::new,
+                        |archives, job| {
+                            if abort.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let (name, result) = run_job(archives, zip_paths, job, filter);
+                            let _ = tx.send(Msg { kind: job.kind, name, result });
+                        },
+                    );
+                }
             });
             drop(tx);
         });
@@ -227,10 +245,23 @@ fn run() -> Result<()> {
         println!("  {k:<20} {kept:>10} van {total:>10} voorkomens");
     }
     let t = Instant::now();
+    let gemeenten = match gemeenten_thread.map(|t| t.join()) {
+        Some(Ok(Ok(g))) => {
+            println!("{} gemeentenamen opgehaald bij PDOK", g.len());
+            g
+        }
+        Some(Ok(Err(e))) => {
+            eprintln!("waarschuwing: gemeentenamen niet opgehaald ({e:#}); tabel gemeente bevat alleen codes");
+            Vec::new()
+        }
+        Some(Err(_)) => bail!("ophalen gemeentenamen is gecrasht"),
+        None => Vec::new(),
+    };
     let opts = gpkg::FinishOptions {
         peildatum: peildatum.clone(),
         views: args.historie || args.niet_bestaand,
         adres: !args.geen_adres,
+        gemeenten,
     };
     writer.finish(&opts, |m| {
         print!("\r{m:<70}");
@@ -266,6 +297,43 @@ fn run_job(
         parse::parse(job.kind, &data, filter)
     })();
     (name, result)
+}
+
+/// Current gemeenten (code, naam, provincie) from PDOK Bestuurlijke Gebieden (OGC API Features).
+fn fetch_gemeenten() -> Result<Vec<gpkg::Gemeente>> {
+    let agent = ureq::Agent::new_with_defaults();
+    let mut url = GEMEENTEN_URL.to_string();
+    let mut out = Vec::new();
+    loop {
+        let mut resp = agent.get(&url).header("User-Agent", "bagextract2").call().with_context(|| format!("GET {url}"))?;
+        let mut body = String::new();
+        resp.body_mut().as_reader().read_to_string(&mut body)?;
+        let json: serde_json::Value = serde_json::from_str(&body).context("ongeldige JSON van PDOK")?;
+        let feats = json["features"].as_array().context("geen features in antwoord van PDOK")?;
+        for f in feats {
+            let p = &f["properties"];
+            let s = |k: &str| p[k].as_str().map(str::to_owned);
+            if let (Some(code), Some(naam)) = (s("code"), s("naam")) {
+                out.push(gpkg::Gemeente {
+                    code,
+                    naam,
+                    provinciecode: s("ligt_in_provincie_code"),
+                    provincienaam: s("ligt_in_provincie_naam"),
+                });
+            }
+        }
+        let next = json["links"].as_array().and_then(|links| {
+            links.iter().find(|l| l["rel"] == "next").and_then(|l| l["href"].as_str().map(str::to_owned))
+        });
+        match next {
+            Some(n) if !feats.is_empty() => url = n,
+            _ => break,
+        }
+    }
+    if out.is_empty() {
+        bail!("geen gemeenten ontvangen");
+    }
+    Ok(out)
 }
 
 /// Download the extract into `workdir`, unless a file of the same size is already there.
