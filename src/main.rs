@@ -54,6 +54,10 @@ struct Args {
     /// gemeentenamen niet ophalen bij PDOK (tabel gemeente bevat dan alleen codes)
     #[arg(long)]
     geen_gemeentenamen: bool,
+    /// compacte variant met de meest gebruikte data: zonder de tabellen verblijfsobject,
+    /// nummeraanduiding en de koppeltabellen (hun inhoud staat in 'adres'); ongeveer de helft kleiner
+    #[arg(long, conflicts_with_all = ["compleet", "historie", "niet_bestaand", "geen_adres"])]
+    compact: bool,
     /// alleen deze objecttypen, bijv. --alleen pnd,vbo (pnd,vbo,num,opr,wpl,lig,sta,gwr)
     #[arg(long, value_delimiter = ',')]
     alleen: Vec<String>,
@@ -113,6 +117,18 @@ fn run() -> Result<()> {
             .collect::<Result<_>>()?
     };
 
+    if args.compact {
+        // compact leaves out verblijfsobject and nummeraanduiding, which is only
+        // acceptable because their content is in the adres table
+        let needed = [Kind::Verblijfsobject, Kind::Nummeraanduiding, Kind::OpenbareRuimte, Kind::Woonplaats];
+        let missing: Vec<&str> = needed.iter().filter(|k| !kinds.contains(k)).map(|k| k.code()).collect();
+        if !missing.is_empty() {
+            bail!(
+                "--compact vervangt verblijfsobject en nummeraanduiding door de tabel adres; voeg voor adres toe aan --alleen: {}",
+                missing.join(", ").to_lowercase()
+            );
+        }
+    }
     if args.output.exists() {
         if !args.force {
             bail!("{} bestaat al (gebruik --force om te overschrijven)", args.output.display());
@@ -170,7 +186,7 @@ fn run() -> Result<()> {
     // fetch gemeente names in the background while parsing
     let gemeenten_thread = (!args.geen_gemeentenamen && !args.geen_adres).then(|| std::thread::spawn(fetch_gemeenten));
 
-    let mut writer = gpkg::GpkgWriter::create(&args.output, &kinds, &extract_date, &peildatum)?;
+    let mut writer = gpkg::GpkgWriter::create(&args.output, &kinds, &extract_date, &peildatum, args.compact)?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
     let (tx, rx) = crossbeam_channel::bounded::<Msg>(threads * 2);
     let abort = AtomicBool::new(false);

@@ -57,12 +57,13 @@ Op Windows zelf kan ook gewoon `cargo build --release` (met de MSVC-toolchain).
 | `--niet-bestaand` | alleen: ook gesloopte / ingetrokken / niet gerealiseerde / ten onrechte opgevoerde objecten |
 | `--peildatum YYYY-MM-DD` | datum voor "actueel" (standaard: datum van het extract) |
 | `--geen-adres` | geen tabel `adres` aanmaken |
+| `--compact` | compacte variant: alleen de meest gebruikte data, ongeveer de helft kleiner (niet samen met `--compleet`) |
 | `--geen-gemeentenamen` | gemeentenamen niet bij PDOK ophalen (tabel `gemeente` bevat dan alleen codes) |
 | `--alleen pnd,vbo,...` | alleen bepaalde objecttypen (`pnd,vbo,num,opr,wpl,lig,sta,gwr`) |
 | `-j, --threads N` | aantal parser-threads (standaard: alle cores) |
 | `--workdir DIR` | map voor download en uitgepakte zips (standaard `./intermediate`) |
 
-## Twee varianten
+## Drie varianten
 
 **Standaard (actueel):** alleen voorkomens die op de peildatum geldig zijn
 (`begin <= peildatum < eind`), en alleen objecten die bestaan of nog gebouwd gaan
@@ -72,6 +73,25 @@ worden. Kleiner (±12 GB) en direct bruikbaar.
 views `pand_actueel`, `verblijfsobject_actueel`, `nummeraanduiding_actueel` enz. met
 precies dezelfde selectie als de standaardvariant. In QGIS/GDAL zijn deze views net zo
 snel als tabellen: GDAL gebruikt automatisch de ruimtelijke index van de onderliggende tabel.
+
+**`--compact`:** dezelfde actuele selectie als de standaardvariant, maar zonder de grote tabellen
+zonder geometrie, waarvan de inhoud al in `adres` staat: `verblijfsobject`, `nummeraanduiding`,
+`verblijfsobjectgebruiksdoel`, `verblijfsobjectpand` en `adresseerbaarobjectnevenadres`. Er blijven over:
+`pand`, `adres`, `woonplaats`, `ligplaats`, `standplaats`, `openbareruimte`, `gemeente` en `gemeente_woonplaats`.
+Ongeveer 8 GB in plaats van 15,5 GB. Voor bijzonder gebruik (historie, documentgegevens, alle BAG-relaties)
+is `--compleet` bedoeld.
+
+Wat er in `--compact` ontbreekt ten opzichte van de standaardvariant (extract 2026-11-08):
+
+* begin- en einddatum, documentnummer, documentdatum en `geconstateerd` van verblijfsobjecten en nummeraanduidingen;
+* 10 verblijfsobjecten (in gebruik) waarvan het hoofdadres is ingetrokken, en 6 nummeraanduidingen
+  (uitgegeven) waarvan het object is ingetrokken. Dat zijn inconsistenties in de BAG zelf;
+* 3.062 verwijzingen van een verblijfsobject naar een ingetrokken nevenadres;
+* een geïndexeerde koppeling verblijfsobject ↔ pand. `adres.pandidentificatie` heeft een index, maar
+  33.030 verblijfsobjecten liggen in meer dan één pand; daar is het een komma-gescheiden lijst.
+
+`adres` heeft één rij per adres. Een verblijfsobject met nevenadressen staat er dus meer dan eens in;
+verblijfsobjecten tel je met `WHERE ishoofdadres`.
 
 Een *view* in een GeoPackage is een opgeslagen query (SQLite `CREATE VIEW`) die in
 `gpkg_contents` als laag is aangemeld. Er staat geen extra data in; het filter wordt

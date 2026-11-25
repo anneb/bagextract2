@@ -302,7 +302,15 @@ pub struct GpkgWriter {
     /// Rows for the link tables, written after the main tables so that every
     /// table is stored contiguously in the file (better for HTTP range reads).
     pending: PendingLinks,
+    /// --compact: tables only needed to build `adres`, kept in a scratch database
+    work: Option<std::path::PathBuf>,
 }
+
+/// With --compact these tables go to a scratch database (attached as `work`) that is
+/// deleted after `adres` has been built; they never end up in the GeoPackage.
+const COMPACT_WORK: [&str; 3] = ["verblijfsobject", "nummeraanduiding", "adresseerbaarobjectnevenadres"];
+/// With --compact these are not written at all (their content is in `adres`).
+const COMPACT_SKIP: [&str; 2] = ["verblijfsobjectgebruiksdoel", "verblijfsobjectpand"];
 
 /// (identificatie, begin, eind, status or type, value)
 type LinkRow = (Option<String>, Option<String>, Option<String>, Option<String>, String);
@@ -315,7 +323,7 @@ struct PendingLinks {
 }
 
 impl GpkgWriter {
-    pub fn create(path: &Path, kinds: &[Kind], extract_date: &str, peil: &str) -> Result<Self> {
+    pub fn create(path: &Path, kinds: &[Kind], extract_date: &str, peil: &str, compact: bool) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA application_id = 1196444487; -- 'GPKG'
@@ -366,9 +374,23 @@ impl GpkgWriter {
         for k in kinds {
             tables.extend(tables_for(*k).iter().copied());
         }
+        let work = if compact {
+            for t in COMPACT_SKIP {
+                tables.remove(t);
+            }
+            let w = path.with_extension("compact-werk.sqlite");
+            let _ = std::fs::remove_file(&w);
+            conn.execute("ATTACH DATABASE ?1 AS work", params![w.to_string_lossy()])?;
+            conn.execute_batch("PRAGMA work.journal_mode = OFF; PRAGMA work.synchronous = OFF;")?;
+            Some(w)
+        } else {
+            None
+        };
         let description = format!("BAG extract {extract_date}, peildatum {peil}, gemaakt met bagextract2");
         for t in TABLES.iter().filter(|t| tables.contains(t.name)) {
-            let mut sql = format!("CREATE TABLE \"{}\" (fid INTEGER PRIMARY KEY NOT NULL", t.name);
+            let in_work = work.is_some() && COMPACT_WORK.contains(&t.name);
+            let schema = if in_work { "work." } else { "" };
+            let mut sql = format!("CREATE TABLE {schema}\"{}\" (fid INTEGER PRIMARY KEY NOT NULL", t.name);
             if let Some((g, gt)) = t.geom {
                 sql += &format!(", \"{g}\" {gt}");
             }
@@ -377,10 +399,12 @@ impl GpkgWriter {
             }
             sql += ")";
             conn.execute_batch(&sql)?;
-            register_layer(&conn, t.name, t.geom, &description)?;
+            if !in_work {
+                register_layer(&conn, t.name, t.geom, &description)?;
+            }
         }
         conn.execute_batch("BEGIN")?;
-        Ok(GpkgWriter { conn, in_tx: true, warned: HashSet::new(), tables, description, pending: PendingLinks::default() })
+        Ok(GpkgWriter { conn, in_tx: true, warned: HashSet::new(), tables, description, pending: PendingLinks::default(), work })
     }
 
     fn check_status(&mut self, kind: Kind, status: Option<&str>) {
@@ -412,8 +436,10 @@ impl GpkgWriter {
                     let pand = (!o.panden.is_empty()).then(|| o.panden.join(","));
                     st.execute(params![o.identificatie, o.begin, o.eind, o.documentnummer, o.documentdatum, o.geconstateerd, o.hoofdadres, o.status, o.oppervlakte, doel, pand, o.geom])?;
                     let link = |v: &String| (o.identificatie.clone(), o.begin.clone(), o.eind.clone(), o.status.clone(), v.clone());
-                    self.pending.gebruiksdoel.extend(o.gebruiksdoel.iter().map(link));
-                    self.pending.pand.extend(o.panden.iter().map(link));
+                    if self.work.is_none() {
+                        self.pending.gebruiksdoel.extend(o.gebruiksdoel.iter().map(link));
+                        self.pending.pand.extend(o.panden.iter().map(link));
+                    }
                     self.pending.nevenadres.extend(o.nevenadres.iter().map(|n| {
                         (o.identificatie.clone(), o.begin.clone(), o.eind.clone(), Some("Verblijfsobject".to_string()), n.clone())
                     }));
@@ -485,6 +511,11 @@ impl GpkgWriter {
         let c = &self.conn;
         let present: Vec<&TableDef> = TABLES.iter().filter(|t| self.tables.contains(t.name)).collect();
         for t in &present {
+            if self.work.is_some() && COMPACT_WORK.contains(&t.name) {
+                // scratch table: only the identificatie index that building `adres` needs
+                create_index(c, &format!("work.{}", t.name), 0, t.indexes[0])?;
+                continue;
+            }
             for (i, col) in t.indexes.iter().enumerate() {
                 log(&format!("index {}({col})", t.name));
                 create_index(c, t.name, i, col)?;
@@ -525,7 +556,10 @@ impl GpkgWriter {
                 create_gemeente_table(c, &self.tables, &opts.gemeenten, &self.description)?;
                 log("tabel adres");
                 build_adres(c, &self.tables, peil, &self.description)?;
-                for (i, col) in ["postcode, huisnummer", "nummeraanduiding", "adresseerbaarobject"].iter().enumerate() {
+                for (i, col) in ["postcode, huisnummer", "nummeraanduiding", "adresseerbaarobject", "pandidentificatie"]
+                    .iter()
+                    .enumerate()
+                {
                     log(&format!("index adres({col})"));
                     create_index(c, "adres", i, col)?;
                 }
@@ -534,6 +568,10 @@ impl GpkgWriter {
             } else {
                 eprintln!("\ntabel adres overgeslagen: vereist {}", needed.join(", "));
             }
+        }
+        if let Some(w) = &self.work {
+            c.execute_batch("DETACH DATABASE work")?;
+            std::fs::remove_file(w)?;
         }
         // Views get the extent of their table. Without it, some readers (gdal3.js in the
         // browser) compute it by reading every geometry: 7.9 GB for bag.gpkg.
@@ -562,7 +600,7 @@ impl GpkgWriter {
             ("verblijfsobjectpand", "verblijfsobjectstatus, gerelateerdpand", &p.pand),
             ("adresseerbaarobjectnevenadres", "typeadresseerbaarobject, nevenadres", &p.nevenadres),
         ] {
-            if rows.is_empty() {
+            if rows.is_empty() || !self.tables.contains(table) {
                 continue;
             }
             log(&format!("koppeltabel {table}"));
@@ -606,9 +644,14 @@ fn write_feature_counts(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// `table` may carry a schema prefix ("work.nummeraanduiding").
 fn create_index(c: &Connection, table: &str, i: usize, col: &str) -> Result<()> {
+    let (schema, name) = match table.split_once('.') {
+        Some((s, n)) => (format!("{s}."), n),
+        None => (String::new(), table),
+    };
     let cols = col.split(',').map(|c| format!("\"{}\"", c.trim())).collect::<Vec<_>>().join(",");
-    c.execute_batch(&format!("CREATE INDEX \"{table}_idx{i}\" ON \"{table}\" ({cols})"))?;
+    c.execute_batch(&format!("CREATE INDEX {schema}\"{name}_idx{i}\" ON \"{name}\" ({cols})"))?;
     Ok(())
 }
 
