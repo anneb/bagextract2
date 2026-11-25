@@ -40,6 +40,9 @@ Op Windows zelf kan ook gewoon `cargo build --release` (met de MSVC-toolchain).
 # of een map waarin de binnenste zips (9999PND08112026.zip, ...) al staan
 ./target/release/bagextract2 /pad/naar/intermediate -o bag.gpkg
 
+# compacte variant: de meest gebruikte data, ongeveer de helft kleiner
+./target/release/bagextract2 --download --compact -o bag_compact.gpkg
+
 # complete kopie van de BAG (alle historie, alle statussen) + views *_actueel
 ./target/release/bagextract2 --download --compleet -o bag_compleet.gpkg
 ```
@@ -65,9 +68,24 @@ Op Windows zelf kan ook gewoon `cargo build --release` (met de MSVC-toolchain).
 
 ## Drie varianten
 
+| | `--compact` | standaard | `--compleet` |
+|---|---|---|---|
+| bedoeld voor | de meest gebruikte data | het actuele BAG-model | alle BAG-queries, ook historie |
+| voorkomens | actueel, bestaand of te bouwen | actueel, bestaand of te bouwen | alle, met views `*_actueel` |
+| grootte (extract 2026-11-08) | 8,0 GB | 15,5 GB | 31,3 GB |
+| tijd (32 cores) | ongeveer 5 min | 5–10 min | 10–18 min |
+| `pand`, `ligplaats`, `standplaats`, `woonplaats` | ✓ | ✓ | ✓ |
+| `adres` (alleen actueel) | ✓ | ✓ | ✓ |
+| `openbareruimte`, `gemeente`, `gemeente_woonplaats` | ✓ | ✓ | ✓ |
+| `verblijfsobject`, `nummeraanduiding` | – (inhoud in `adres`) | ✓ | ✓ |
+| `verblijfsobjectpand`, `verblijfsobjectgebruiksdoel`, `adresseerbaarobjectnevenadres` | – (inhoud in `adres`) | ✓ | ✓ |
+
+De tijden hangen af van de machine en wat er verder draait. De tijd zit vooral in het schrijven en
+indexeren van de GeoPackage; dat kan maar één schrijfthread doen.
+
 **Standaard (actueel):** alleen voorkomens die op de peildatum geldig zijn
 (`begin <= peildatum < eind`), en alleen objecten die bestaan of nog gebouwd gaan
-worden. Kleiner (±12 GB) en direct bruikbaar.
+worden. Het volledige BAG-model van de actuele stand.
 
 **`--compleet`:** de hele BAG, alle voorkomens en alle statussen. Daarnaast zijn er
 views `pand_actueel`, `verblijfsobject_actueel`, `nummeraanduiding_actueel` enz. met
