@@ -16,6 +16,18 @@ Geïnspireerd op [bagextract](../bagextract) (Node.js, XML → PostGIS SQL), maa
 cargo build --release
 ```
 
+Windows-build (cross-compile vanuit Linux/WSL, levert één losse `.exe` zonder DLL's):
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+cargo install cargo-zigbuild
+pip install ziglang            # C-compiler voor SQLite en ring
+cargo zigbuild --release --target x86_64-pc-windows-gnu
+# -> target/x86_64-pc-windows-gnu/release/bagextract2.exe
+```
+
+Op Windows zelf kan ook gewoon `cargo build --release` (met de MSVC-toolchain).
+
 ## Gebruik
 
 ```bash
