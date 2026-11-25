@@ -519,9 +519,9 @@ mod tests {
 </gml:MultiSurface></O:multivlak></O:geometrie><O:status>Woonplaats aangewezen</O:status></O:Woonplaats></b:bagObject></x>"#;
         let r = parse(Kind::Woonplaats, xml.as_bytes(), &all()).unwrap();
         let g = r.objs[0].geom.as_ref().unwrap();
-        // header 8 (no envelope), then wkb: byteorder + type(6) + npolys(2)
-        assert_eq!(u32::from_le_bytes(g[9..13].try_into().unwrap()), 6);
-        assert_eq!(u32::from_le_bytes(g[13..17].try_into().unwrap()), 2);
+        // header 8 + envelope 32, then wkb: byteorder + type(6) + npolys(2)
+        assert_eq!(u32::from_le_bytes(g[41..45].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(g[45..49].try_into().unwrap()), 2);
         assert_eq!(r.objs[0].naam.as_deref(), Some("Hoogerheide"));
     }
 }

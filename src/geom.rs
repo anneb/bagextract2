@@ -55,12 +55,30 @@ const WKB_POINT: u32 = 1;
 const WKB_POLYGON: u32 = 3;
 const WKB_MULTIPOLYGON: u32 = 6;
 
-/// GeoPackage binary header: magic, version, flags (little endian, no envelope), srs id.
-fn header(buf: &mut Vec<u8>) {
+/// GeoPackage binary header: magic, version, flags (little endian, envelope type), srs id, envelope.
+fn header(buf: &mut Vec<u8>, env: Option<&Envelope>) {
     buf.extend_from_slice(b"GP");
     buf.push(0); // version
-    buf.push(0b0000_0001); // bit0 = little endian, envelope type 0 (none)
+    // flags: bit0 = little endian, bits 1-3 = envelope type (0 = none, 1 = xy)
+    buf.push(if env.is_some() { 0b0000_0011 } else { 0b0000_0001 });
     buf.extend_from_slice(&SRS_RD.to_le_bytes());
+    if let Some(e) = env {
+        for v in [e.minx, e.maxx, e.miny, e.maxy] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn polygons_envelope(polys: &[Polygon]) -> Envelope {
+    let mut env = Envelope::empty();
+    for poly in polys {
+        if let Some(ext) = poly.first() {
+            for p in ext {
+                env.add(p);
+            }
+        }
+    }
+    env
 }
 
 fn wkb_polygon_body(buf: &mut Vec<u8>, poly: &Polygon) {
@@ -80,7 +98,7 @@ fn polygon_size(poly: &Polygon) -> usize {
 
 pub fn gpkg_point(x: f64, y: f64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(8 + 21);
-    header(&mut buf);
+    header(&mut buf, None);
     buf.push(1);
     buf.extend_from_slice(&WKB_POINT.to_le_bytes());
     buf.extend_from_slice(&x.to_le_bytes());
@@ -88,11 +106,11 @@ pub fn gpkg_point(x: f64, y: f64) -> Vec<u8> {
     buf
 }
 
-// Polygons are written without envelope in the header (optional in GeoPackage,
-// saves 32 bytes per geometry); readers compute it from the WKB when needed.
+/// Polygons get an xy envelope in the header (points do not need one, as GDAL does).
 pub fn gpkg_polygon(poly: &Polygon) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(8 + 5 + polygon_size(poly));
-    header(&mut buf);
+    let env = polygons_envelope(std::slice::from_ref(poly));
+    let mut buf = Vec::with_capacity(8 + 32 + 5 + polygon_size(poly));
+    header(&mut buf, Some(&env));
     buf.push(1);
     buf.extend_from_slice(&WKB_POLYGON.to_le_bytes());
     wkb_polygon_body(&mut buf, poly);
@@ -100,9 +118,10 @@ pub fn gpkg_polygon(poly: &Polygon) -> Vec<u8> {
 }
 
 pub fn gpkg_multipolygon(polys: &[Polygon]) -> Vec<u8> {
+    let env = polygons_envelope(polys);
     let size: usize = polys.iter().map(|p| 5 + polygon_size(p)).sum();
-    let mut buf = Vec::with_capacity(8 + 9 + size);
-    header(&mut buf);
+    let mut buf = Vec::with_capacity(8 + 32 + 9 + size);
+    header(&mut buf, Some(&env));
     buf.push(1);
     buf.extend_from_slice(&WKB_MULTIPOLYGON.to_le_bytes());
     buf.extend_from_slice(&(polys.len() as u32).to_le_bytes());
