@@ -28,7 +28,7 @@ jobs:
           - { target: x86_64-apple-darwin,        os: macos-latest }
           - { target: aarch64-apple-darwin,       os: macos-latest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust
         run: |
@@ -71,11 +71,11 @@ jobs:
           fi
 
       - name: Attestatie (build provenance)
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: ${{ steps.pak.outputs.bestand }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: ${{ steps.pak.outputs.bestand }}
@@ -87,7 +87,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
