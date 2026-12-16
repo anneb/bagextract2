@@ -10,6 +10,22 @@ Geïnspireerd op [bagextract](../bagextract) (Node.js, XML → PostGIS SQL), maa
   iedere thread leest zelf uit de zip (eigen file handle), en één writer-thread
   schrijft alles in één SQLite-transactie weg.
 
+## Downloaden
+
+Kant-en-klare binaries staan bij de [releases](https://github.com/anneb/bagextract2/releases): Linux (statisch,
+x86_64 en aarch64), Windows (x86_64) en macOS (Intel en Apple Silicon). Uitpakken en `bagextract2` starten; er
+hoeft niets anders geïnstalleerd te worden.
+
+De binaries worden op GitHub Actions gebouwd uit de getagde commit (`.github/workflows/release.yml`). Controleren:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing          # checksum
+gh attestation verify bagextract2-<versie>-<target>.tar.gz --repo anneb/bagextract2   # gebouwd door deze workflow
+```
+
+Een nieuwe release maken: versie in `Cargo.toml` ophogen, committen, en een tag pushen
+(`git tag v0.2.0 && git push origin v0.2.0`).
+
 ## Bouwen
 
 ```bash

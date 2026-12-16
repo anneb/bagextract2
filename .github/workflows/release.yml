@@ -1,0 +1,102 @@
+name: release
+
+# Bouwt bij een tag v* binaries voor Linux, Windows en macOS, met SHA-256-checksums en build-provenance-attestaties,
+# en zet ze bij een GitHub-release. Handmatig starten (workflow_dispatch) bouwt alleen, zonder release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write      # ondertekenen van de attestatie (Sigstore)
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,  zig: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest,  zig: true }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest }
+          - { target: x86_64-apple-darwin,        os: macos-latest }
+          - { target: aarch64-apple-darwin,       os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Zig en cargo-zigbuild (statische Linux-builds)
+        if: matrix.zig
+        run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+
+      - name: Bouwen
+        shell: bash
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Inpakken
+        id: pak
+        shell: bash
+        run: |
+          versie=${GITHUB_REF_NAME#v}
+          [ "$GITHUB_REF_TYPE" = "tag" ] || versie=$(git rev-parse --short HEAD)
+          naam=bagextract2-$versie-${{ matrix.target }}
+          mkdir "$naam"
+          cp README.md "$naam/"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp target/${{ matrix.target }}/release/bagextract2.exe "$naam/"
+            7z a "$naam.zip" "$naam" > /dev/null
+            echo "bestand=$naam.zip" >> "$GITHUB_OUTPUT"
+          else
+            cp target/${{ matrix.target }}/release/bagextract2 "$naam/"
+            tar czf "$naam.tar.gz" "$naam"
+            echo "bestand=$naam.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attestatie (build provenance)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pak.outputs.bestand }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.pak.outputs.bestand }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --generate-notes --verify-tag
